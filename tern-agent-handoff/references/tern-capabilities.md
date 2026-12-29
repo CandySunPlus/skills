@@ -31,6 +31,8 @@ Tern splits responsibility between two processes:
 | `custom` | `--cmd <cmd>` | Depends on command | `tern agents` / `capture --surfaces` delta | *(pass in `--cmd` or after `--`)* | *(pass in `--cmd` or after `--`)* |
 
 - Unsupported convenience flags raise an explicit error instead of being silently dropped.
+- `omp` presets live under `modelPresets:` in `~/.omp/agent/config.yml` (check key names before launching with `--preset`).
+- Pass multiline prompts or prompts containing backticks/`$` via `--message-file - <<'EOF'` (single-quoted heredoc) or a file so the shell preserves them verbatim.
 - Append any agent-native flags verbatim after `--` (or via `--agent-args "..."`):
   - `open omp-codex --agent omp -- --preset codex --thinking high`
   - `open omp-plan --agent omp -- --plan-yolo --no-lsp`
@@ -59,7 +61,9 @@ Surface permissions/destructive confirmations to the user instead of auto-approv
 | `no Tern window on this machine shows this pane` | Running on a remote host (WSL/SSH) whose GUI window lives on another device | Automatic fallback floats the peer as PiP over the origin pane (falling back to a background tab in the current session if `pip` fails or `TERN_AGENT_PARK_FALLBACK=tab`). |
 | `launch_args_ignored: true` | `open --reuse` or `call` targeted a live peer with different launch flags | Reuse keeps the running process; open a new `<name>` or `close` and reopen with the new flags. |
 | Pane shows `hibernated` | Daemon slept an idle pane | `call` and `answer` automatically run `tern wake` and re-apply `tern keep-awake on`. |
-| `state: "timeout"` | Turn exceeded `--timeout` (default 180s) | Check `read <name> --raw` to see if it is still running or awaiting input before re-sending. |
+| `state: "timeout"` | Turn exceeded `--timeout` (default 180s) | Run `read <name> --last 6` (structured transcript) and `read <name> --raw` first to check whether the reply just finished or awaits input before re-sending. |
+| `scope_mismatch` | Existing registration belongs to a different `daemon_socket` or `window_key` | Pick a different `<name>`, pass `--replace` on `adopt`, or remove the stale entry explicitly; `--auto-open` refuses to overwrite it. |
+| `warnings` field present | Non-fatal `keep-awake`, `focus`, or `rename` call returned nonzero | Inspect the listed warnings; pane interaction succeeded, though hibernation protection, tab title, or focus restoration may need manual follow-up. |
 | Prompt > 8 KiB | Long handoff brief risks PTY paste buffer issues | `tern_agent.py` writes the full text via `mkstemp` (mode `0600`) inside owner-only dir `$XDG_RUNTIME_DIR/tern-agent-handoff-<uid>` (or `$TMPDIR/tern-agent-handoff-<uid>`, mode `0700`) and sends a pointer prompt automatically. |
 | Stale entry in `list` | Pane was closed outside `tern_agent.py` | Run `list --prune` or `close --prune`, then reopen `<name>`. |
 | Shell prompt didn't settle before launch | Shell lacks OSC 133 integration | `wait_prompt` falls through after 5s and still runs the launch command via `tern run`. |
