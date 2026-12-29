@@ -30,6 +30,7 @@ if op=="agents":
 elif op=="split":
     assert a[:2]==["10","right"],a
     assert a[a.index("--")+1:]==["omp","--preset","deep"],a
+    state["split_count"]=state.get("split_count",0)+1
     state["child"]={"pane":11,"host":state.get("new_host",0),"window":"w1","state":"idle","model":"GPT Astra","cwd":state["source"]["cwd"]}
     result={"block":11,"tab":1,"session":1}
 elif op=="send":
@@ -108,6 +109,10 @@ class EndToEnd(unittest.TestCase):
         return self.cli("release", "--pane", "11", "--id", ident,
                         "--window", "w1", "--ready-timeout", "1")
 
+    def followup(self, previous_id):
+        return self.cli("followup", "--pane", "11", "--previous-id", previous_id,
+                        "--window", "w1", "--ready-timeout", "1", text="Review the fixed diff")
+
     def test_call_from_dispatch_to_verified_result(self):
         rc, row, _ = self.dispatch()
         self.assertEqual((rc, row["state"], row["pane"], row["parked"]), (0, "submitted", "11", True))
@@ -115,6 +120,33 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual((rc, result["state"]), (0, "completed"))
         self.assertIn("verified evidence", result["result"])
         self.assertTrue(self.state_now()["parked"])
+
+    def test_followup_reuses_same_pane_and_enforces_two_round_limit(self):
+        rc, first, _ = self.dispatch()
+        self.assertEqual(rc, 0)
+        rc, _, _ = self.collect("call", first["id"])
+        self.assertEqual(rc, 0)
+        rc, second, _ = self.followup(first["id"])
+        self.assertEqual((rc, second["state"], second["pane"], second["round"], second["reused"]),
+                         (0, "submitted", first["pane"], 2, True))
+        self.assertEqual(first["workflow_id"], second["workflow_id"])
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(self.state_now()["split_count"], 1)
+        rc, result, _ = self.collect("call", second["id"])
+        self.assertEqual((rc, result["state"]), (0, "completed"))
+        rc, blocked, _ = self.followup(second["id"])
+        self.assertEqual((rc, blocked["state"]), (3, "budget_exhausted"))
+        self.assertEqual(self.state_now()["split_count"], 1)
+        self.assertEqual(sum(m["role"] == "user" for m in self.state_now()["messages"]), 2)
+
+    def test_followup_refuses_stale_previous_turn(self):
+        rc, first, _ = self.dispatch()
+        self.assertEqual(rc, 0)
+        rc, _, _ = self.followup(first["id"])
+        self.assertEqual(rc, 0)
+        rc, row, _ = self.followup(first["id"])
+        self.assertEqual((rc, row["state"]), (1, "error"))
+        self.assertEqual(sum(m["role"] == "user" for m in self.state_now()["messages"]), 2)
 
     def test_handoff_requires_ready_and_release_is_idempotent(self):
         rc, row, _ = self.dispatch("handoff")

@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -122,10 +123,30 @@ def response(messages, request, wanted):
     return text
 
 
-def prompt_for(mode, ident, task):
+def workflow_line(workflow_id, round_no, limit, source):
+    return f"TERN-HANDOFF-WORKFLOW {workflow_id} ROUND {round_no}/{limit} SOURCE {source}"
+
+
+def previous_workflow(messages, ident):
+    req = marker(ident, "REQUEST")
+    if not response(messages, req, marker(ident, "RESULT")):
+        raise HandoffError("previous call is not a verified completed turn")
+    text = next(m["text"] for m in messages
+                if m.get("role") == "user" and has_line(m.get("text"), req))
+    matches = [re.fullmatch(r"TERN-HANDOFF-WORKFLOW ([0-9a-f-]+) ROUND (\d+)/(\d+) SOURCE (\d+)", line.strip())
+               for line in text.splitlines()]
+    matches = [m for m in matches if m]
+    if len(matches) != 1:
+        raise HandoffError("previous call has no unique workflow receipt; do not guess a session")
+    root, round_no, limit, source = matches[0].groups()
+    return task_id(root), int(round_no), int(limit), source
+
+
+def prompt_for(mode, ident, task, workflow=None):
     req = marker(ident, "REQUEST")
     if mode == "call":
-        return (f"{req}\nYou are a delegated Agent. Follow the task and its scope. "
+        receipt = (workflow + "\n") if workflow else ""
+        return (f"{req}\n{receipt}You are a delegated Agent. Follow the task and its scope. "
                 "The caller retains ownership. Complete this single delegation and return to the caller; "
                 "do not independently dispatch another Agent, request a new review round, or message another pane "
                 "unless the task explicitly authorizes that separate delegation. Return a final response whose first line is exactly:\n"
@@ -229,6 +250,10 @@ def dispatch(args):
     text, temp = task_text(task, ident)
     info = {"id": ident, "mode": args.mode, "source": source, "window": tern.window,
             "temp_dir": temp}
+    workflow = None
+    if args.mode == "call":
+        info.update(workflow_id=ident, round=1, max_rounds=args.max_rounds)
+        workflow = workflow_line(ident, 1, args.max_rounds, source)
     emit("creating", **info)
     new = tern.run("split", source, "right", "--cwd", str(cwd), "--json", "--", *command, parse=True)
     pane = positive_id(new["block"])
@@ -238,7 +263,7 @@ def dispatch(args):
     emit("created", **info)
     try:
         ready_agent(tern, pane, src, time.monotonic() + args.ready_timeout, args.expect_model)
-        tern.send(pane, prompt_for(args.mode, ident, text))
+        tern.send(pane, prompt_for(args.mode, ident, text, workflow))
         if not observe_submission(tern, pane, marker(ident, "REQUEST"), args.ready_timeout):
             emit("submission_unconfirmed", **info, note="Inspect in Tern; do not resend automatically")
             return 1
@@ -254,6 +279,52 @@ def dispatch(args):
     except HandoffError as e:
         emit("blocked", **info, note=str(e))
         return 1
+
+
+def followup(args):
+    """Only the caller of a verified call can continue its existing session."""
+    tern = Tern(args.window)
+    pane, previous = args.pane, args.previous_id
+    source = args.source or os.environ.get("TERN_PANE")
+    if not source or not source.isdigit() or int(source) < 1 or source == pane:
+        raise HandoffError("identify the original source Agent, not the target pane")
+    src = tern.agent(source)
+    tern.window = tern.window or str(src.get("window") or "")
+    target = tern.agent(pane)
+    if "host" not in src or "host" not in target or src["host"] != target["host"]:
+        raise HandoffError("could not confirm same Host for this follow-up")
+    cwd = Path(args.cwd).expanduser().resolve()
+    check_project(src, cwd)
+    check_project(target, cwd)
+    if target.get("state") != "idle":
+        raise HandoffError("target must be idle before sending another turn")
+    if args.expect_model and args.expect_model.casefold() not in str(target.get("model") or "").casefold():
+        raise HandoffError("target model no longer matches the requested model")
+    root, round_no, limit, owner = previous_workflow(tern.transcript(pane), previous)
+    if owner != source:
+        raise HandoffError("only the original caller can continue this workflow")
+    info = {"workflow_id": root, "round": round_no, "max_rounds": limit, "pane": pane,
+            "source": source, "window": tern.window, "previous_id": previous}
+    if round_no >= limit:
+        emit("budget_exhausted", **info, note="No further review round; report remaining findings")
+        return 3
+    task = sys.stdin.read().strip()
+    if not task:
+        raise HandoffError("follow-up task must be provided on stdin")
+    ident = str(uuid.uuid4())
+    text, temp = task_text(task, ident)
+    info.update(id=ident, mode="call", round=round_no+1, temp_dir=temp)
+    emit("sending", **info)
+    try:
+        tern.send(pane, prompt_for("call", ident, text, workflow_line(root, round_no+1, limit, source)))
+        if observe_submission(tern, pane, marker(ident, "REQUEST"), args.ready_timeout):
+            emit("submitted", **info, reused=True)
+            return 0
+    except HandoffError as e:
+        emit("submission_unconfirmed", **info, note=str(e))
+        return 1
+    emit("submission_unconfirmed", **info, note="Inspect same pane; do not resend automatically")
+    return 1
 
 
 def collect(args):
@@ -324,8 +395,17 @@ def main():
     p.add_argument("--cwd", default=os.getcwd())
     p.add_argument("--expect-model", help="optional substring of the displayed target model")
     p.add_argument("--ready-timeout", type=int, default=45)
+    p.add_argument("--max-rounds", type=int, default=2, help="call workflow's total rounds including first")
     p.add_argument("--no-park", action="store_true")
     p.add_argument("command", nargs=argparse.REMAINDER)
+    p = subs.add_parser("followup", help="continue a completed call in the same Agent session, within its budget")
+    p.add_argument("--pane", type=positive_id, required=True)
+    p.add_argument("--previous-id", type=task_id, required=True)
+    p.add_argument("--source", type=positive_id)
+    p.add_argument("--window")
+    p.add_argument("--cwd", default=os.getcwd())
+    p.add_argument("--expect-model")
+    p.add_argument("--ready-timeout", type=int, default=45)
     p = subs.add_parser("collect", help="verify matching result or READY reply")
     p.add_argument("--mode", choices=("call", "handoff"), required=True)
     p.add_argument("--pane", type=positive_id, required=True)
@@ -338,10 +418,10 @@ def main():
     p.add_argument("--window")
     p.add_argument("--ready-timeout", type=int, default=45)
     args = parser.parse_args()
-    if any(getattr(args, name, 1) <= 0 for name in ("timeout", "ready_timeout")):
-        parser.error("timeouts must be positive")
+    if any(getattr(args, name, 1) <= 0 for name in ("timeout", "ready_timeout", "max_rounds")):
+        parser.error("timeouts and round budget must be positive")
     try:
-        return {"dispatch": dispatch, "collect": collect, "release": release}[args.action](args)
+        return {"dispatch": dispatch, "followup": followup, "collect": collect, "release": release}[args.action](args)
     except (HandoffError, KeyError, ValueError, OSError) as e:
         emit("error", note=str(e))
         return 1
