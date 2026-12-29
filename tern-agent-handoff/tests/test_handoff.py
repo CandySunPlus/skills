@@ -1,0 +1,189 @@
+"""Exercise the actual CLI entry point against a deterministic Tern double."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+BASE = Path(__file__).resolve().parents[1]
+SCRIPT = BASE / "scripts" / "handoff.py"
+SPEC = importlib.util.spec_from_file_location("handoff", SCRIPT)
+handoff = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(handoff)
+FAKE = r'''#!/usr/bin/env python3
+import sys, os, json
+from pathlib import Path
+p=Path(os.environ["FAKE_STATE"])
+state=json.loads(p.read_text())
+a=sys.argv[1:]
+op=a.pop(0)
+if "--window" in a:
+    i=a.index("--window"); assert a[i+1]=="w1"; del a[i:i+2]
+if op=="agents":
+    if a[0]=="transcript": result=state["messages"]
+    elif a[0]=="wait": result=state["child"]
+    else: result=[state["source"]]+([state["child"]] if state.get("child") else [])
+elif op=="split":
+    assert a[:2]==["10","right"],a
+    assert a[a.index("--")+1:]==["omp","--preset","deep"],a
+    state["child"]={"pane":11,"host":state.get("new_host",0),"window":"w1","state":"idle","model":"GPT Astra","cwd":state["source"]["cwd"]}
+    result={"block":11,"tab":1,"session":1}
+elif op=="send":
+    assert a[0]=="11",a
+    if a[1]=="paste":
+        assert a[2]=="--",a
+        state["draft"]=a[3]
+    else:
+        assert a[1:]==["keys","Enter"],a
+        text=state.pop("draft")
+        if not state.get("drop_prompt"):
+            state["messages"].append({"role":"user","text":text})
+            req=text.splitlines()[0]
+            if req.endswith("START"):
+                state["child"]["state"]="working"
+            elif state.get("needs_input"):
+                state["child"]["state"]="waiting_input"
+            else:
+                if "prospective successor" in text:
+                    kind="READY"
+                else:
+                    kind="RESULT"
+                tail=req.rsplit(" ",1)[0]+" "+kind
+                if state.get("wrong_result"): tail="TERN-HANDOFF old RESULT"
+                state["messages"].append({"role":"assistant","text":tail+"\nverified evidence"})
+    result={}
+elif op=="park":
+    assert a[0]=="11"; state["parked"]=True; result={}
+else: raise SystemExit("unexpected op "+op)
+p.write_text(json.dumps(state))
+print(json.dumps(result))
+'''
+
+
+class EndToEnd(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.root = Path(self.dir.name)
+        self.state_path = self.root / "state.json"
+        self.fake = self.root / "tern"
+        self.fake.write_text(FAKE)
+        self.fake.chmod(0o700)
+        self.state = {"source": {"pane": 10, "host": 0, "window": "w1", "state": "working",
+                                 "cwd": str(self.root)}, "messages": []}
+        self.save()
+
+    def save(self):
+        self.state_path.write_text(json.dumps(self.state))
+
+    def state_now(self):
+        return json.loads(self.state_path.read_text())
+
+    def cli(self, *args, text=None):
+        env = {**os.environ, "TERN_EXE": str(self.fake), "TERN_PANE": "10",
+               "FAKE_STATE": str(self.state_path)}
+        p = subprocess.run([sys.executable, str(SCRIPT), *args], input=text,
+                           cwd=self.root, env=env, capture_output=True, text=True, timeout=15)
+        try:
+            rows = [json.loads(line) for line in p.stdout.splitlines()]
+        except ValueError:
+            self.fail(p.stdout + p.stderr)
+        self.assertTrue(rows, p.stderr)
+        return p.returncode, rows[-1], rows
+
+    def dispatch(self, mode="call"):
+        return self.cli("dispatch", "--mode", mode, "--cwd", str(self.root),
+                        "--ready-timeout", "1", "--", "omp", "--preset", "deep",
+                        text="Inspect changes without editing.")
+
+    def collect(self, mode, ident, timeout="3"):
+        return self.cli("collect", "--mode", mode, "--pane", "11", "--id", ident,
+                        "--window", "w1", "--timeout", timeout)
+
+    def release(self, ident):
+        return self.cli("release", "--pane", "11", "--id", ident,
+                        "--window", "w1", "--ready-timeout", "1")
+
+    def test_call_from_dispatch_to_verified_result(self):
+        rc, row, _ = self.dispatch()
+        self.assertEqual((rc, row["state"], row["pane"], row["parked"]), (0, "submitted", "11", True))
+        rc, result, _ = self.collect("call", row["id"])
+        self.assertEqual((rc, result["state"]), (0, "completed"))
+        self.assertIn("verified evidence", result["result"])
+        self.assertTrue(self.state_now()["parked"])
+
+    def test_handoff_requires_ready_and_release_is_idempotent(self):
+        rc, row, _ = self.dispatch("handoff")
+        self.assertEqual(rc, 0)
+        ident = row["id"]
+        rc, ack, _ = self.collect("handoff", ident)
+        self.assertEqual((rc, ack["state"]), (0, "ready"))
+        self.assertEqual(self.state_now()["child"]["state"], "idle")
+        rc, accepted, _ = self.release(ident)
+        self.assertEqual((rc, accepted["state"]), (0, "accepted"))
+        self.assertEqual(self.state_now()["child"]["state"], "working")
+        rc, again, _ = self.release(ident)
+        self.assertEqual((rc, again["state"]), (0, "accepted"))
+        self.assertEqual(sum(m["role"] == "user" for m in self.state_now()["messages"]), 2)
+
+    def test_waiting_input_is_not_completion(self):
+        self.state["needs_input"] = True; self.save()
+        rc, row, _ = self.dispatch()
+        self.assertEqual(rc, 0)
+        rc, result, _ = self.collect("call", row["id"])
+        self.assertEqual((rc, result["state"]), (2, "waiting_input"))
+
+    def test_wrong_host_never_gets_task(self):
+        self.state["new_host"] = 2; self.save()
+        rc, row, _ = self.dispatch()
+        self.assertEqual((rc, row["state"]), (1, "blocked"))
+        self.assertFalse(self.state_now()["messages"])
+
+    def test_unconfirmed_send_is_not_retried(self):
+        self.state["drop_prompt"] = True; self.save()
+        rc, row, _ = self.dispatch()
+        self.assertEqual((rc, row["state"]), (1, "submission_unconfirmed"))
+        self.assertFalse(self.state_now().get("parked"))
+
+    def test_stale_idle_wrong_marker_never_completes(self):
+        self.state["wrong_result"] = True; self.save()
+        rc, row, _ = self.dispatch()
+        self.assertEqual(rc, 0)
+        rc, result, _ = self.collect("call", row["id"], "1")
+        self.assertEqual((rc, result["state"]), (124, "timeout"))
+
+    def test_no_release_without_ack(self):
+        rc, row, _ = self.dispatch("call")
+        self.assertEqual(rc, 0)
+        rc, result, _ = self.release(row["id"])
+        self.assertEqual((rc, result["state"]), (1, "not_ready"))
+        self.assertEqual(sum(m["role"] == "user" for m in self.state_now()["messages"]), 1)
+
+
+class Protocol(unittest.TestCase):
+    def test_stale_tool_and_user_echo_do_not_count(self):
+        request = "TERN-HANDOFF test REQUEST"
+        result = "TERN-HANDOFF test RESULT"
+        self.assertIsNone(handoff.response([{"role":"assistant","text":result},
+            {"role":"user","text":request}, {"role":"tool","text":result}], request, result))
+        self.assertIsNone(handoff.response([{"role":"user","text":request},
+            {"role":"assistant","text":result}, {"role":"user","text":"another turn"}], request,result))
+        self.assertEqual(handoff.response([{"role":"user","text":request},
+            {"role":"assistant","text":result+"\nok"}], request,result), result+"\nok")
+
+    def test_large_task_uses_private_temporary_directory(self):
+        text = "a" * (handoff.INLINE_LIMIT + 1)
+        pointer, directory = handoff.task_text(text, "test")
+        self.addCleanup(lambda: __import__("shutil").rmtree(directory))
+        self.assertEqual((Path(directory) / "task.md").read_text(), text)
+        self.assertEqual(Path(directory).stat().st_mode & 0o777, 0o700)
+        self.assertIn(directory, pointer)
+        self.assertEqual(handoff.task_text("small", "test"), ("small", None))
+
+
+if __name__ == "__main__":
+    unittest.main()

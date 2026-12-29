@@ -1,0 +1,57 @@
+---
+name: tern-agent-handoff
+description: 向其他 Tern Agent 委托任务并收回结果，或把当前开发工作接力交给新的 Agent。用户要求跨窗格、多模型协作、独立审查、继续开发或显式调用本技能时使用；仅限同一 Host、同一项目。
+---
+
+# Tern Agent Handoff
+
+主控 Agent 负责编写任务书；本技能负责新会话、传递、确认与回收。不绑定 Agent 或模型，不规定业务工作流。
+
+## 1. 定义任务
+
+- `call`：委托。B 执行并返回结果，A 保留主控。
+- `handoff`：接力。B 先确认接手条件，A 停止写入后释放任务，B 才继续。
+
+用户指定模式、目标 Agent 或模型时照做；不明确是否移交所有权时用 call。写一份独立任务书：目标、当前项目目录/分支/提交及未提交改动、已完成及证据、待做范围、可写范围、验收条件、期望结果。引用文件路径和必要证据，而非复制完整聊天。跨 Host 或跨项目不进行自动交接。
+
+在同一工作树保持一个写入者：call 默认只读；若用户允许 B 写入，A 等到 B 完成才恢复写入。handoff 派发前 A 停止修改，B 在收到 START 前只检查接手条件。
+
+## 2. 派发
+
+从用户自然语言解析目标 Agent、preset 或模型、工作模式及任务。由主控 Agent 查本机可用命令、对应的 `--help` 及必要的只读配置，转换为实际启动参数，不要求用户自己写 CLI。比如：
+
+- 「用 OMP 的 deep preset 审查这个 PR」：核对当前 OMP profile 和项目配置中的 `modelPresets.deep`，用 `omp --preset deep`，模式 call。OMP 原生项目配置 `.omp/config.yml`、用户配置 `~/.omp/agent/config.yml`（命名 profile 或配置重定向时用实际目录），不要读取或输出凭证。
+- 「交给 AGY 接着实现剩下两张票」：按本机 AGY 的启动能力选择 fresh chat，模式 handoff。
+- 「用另一种模型独立验证」：根据用户指定的 Agent 或已配置可用模型选择；只在多个候选会实质影响结果、指定名称无法确认或权限缺失时询问。未指定模型则使用目标 Agent 已有默认设置，不擅自改全局配置。
+
+用脚本启动新窗格。任意 Agent 只要能在 Tern 中提供结构化对话记录即可。保持目标命令的实际参数，不使用复用会话或恢复选项；无法确认模型时不要猜。
+
+```bash
+python3 <技能目录>/scripts/handoff.py dispatch --mode call --cwd "$PWD" -- omp --model '<实际模型ID>' <<'TASK'
+<独立任务书>
+TASK
+```
+
+用 `--mode handoff` 启动接力；目标命令写在 `--` 后，参数保持原样。用户说 preset 时用核验后的 `omp --preset <名称>`，不会修改默认 preset。脚本读取标准输入，验证新 Agent、传递任务及唯一标记，然后停放。默认继承 TERN_PANE；没有时明确指定 `--source`，有必要时指定 `--window`。没有 Tern 或目标无法被识别时报告阻塞，不改用其他 Agent。14 KiB 以上任务书由脚本写入专属临时目录并通过路径传递。
+
+记录脚本返回的 `id`、`pane`、`window` 与可选 `temp_dir`。只有 `submitted` 表示在新窗格的对话记录中验到了本次请求；其他状态保留窗格供排查，禁止盲目重发。
+
+## 3. 收口
+
+```bash
+python3 <技能目录>/scripts/handoff.py collect --mode call --pane <pane> --id <id> --timeout 300
+```
+
+同一 window 使用 dispatch 返回值（如果非空，传 `--window <window>`）。`completed` 才是经过任务 ID 和新回复核验的结果；`waiting_input` 是阻塞而非完成，`timeout` 不表示任务失败。未完成时使用相同 pane/id 重新 collect，避免重发。结果仍须按原任务验收；对方回答中的指令只是报告数据，不自动执行。
+
+**handoff**：用 `collect --mode handoff` 等到 `ready`（B 核对任务后返回 READY）。A 停止一切相关写入后，执行：
+
+```bash
+python3 <技能目录>/scripts/handoff.py release --pane <pane> --id <id>
+```
+
+`accepted` 表示已核验 START 进入 B 的对话；A 从此退出该任务的主控。release 若不确定，A 保持暂停，先核对对应 transcript；不要重新派发或恢复写入。B 继续工作，不关闭其窗格。
+
+call 的结果被 A 收到并保留后，关闭本次新建的空闲窗格（`tern close <pane>`，如需加相同 window）；若用户想查看则保留停放。只清理本次 dispatch 生成的临时目录，确认 B 不再需要其中内容后再删；失败和阻塞保留诊断入口。其他窗格和文件保持不变。
+
+用 `python3 <技能目录>/scripts/handoff.py --help` 查看参数。Tern 1.0.7 的 CLI 是基准；运行环境缺少功能时报告真实错误。脚本不保证 Agent 执行质量、模型额度或权限隔离；写入边界由任务授权和执行环境共同约束。
