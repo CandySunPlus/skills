@@ -126,7 +126,9 @@ def prompt_for(mode, ident, task):
     req = marker(ident, "REQUEST")
     if mode == "call":
         return (f"{req}\nYou are a delegated Agent. Follow the task and its scope. "
-                "The caller retains ownership. Return a final response whose first line is exactly:\n"
+                "The caller retains ownership. Complete this single delegation and return to the caller; "
+                "do not independently dispatch another Agent, request a new review round, or message another pane "
+                "unless the task explicitly authorizes that separate delegation. Return a final response whose first line is exactly:\n"
                 f"{marker(ident, 'RESULT')}\nThen report outcome, evidence, remaining issues and files changed. "
                 "Do not claim checks you did not run.\n\nTASK:\n" + task)
     return (f"{req}\nYou are the prospective successor. Read the task, inspect the specified project "

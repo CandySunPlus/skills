@@ -165,6 +165,12 @@ class EndToEnd(unittest.TestCase):
 
 
 class Protocol(unittest.TestCase):
+    def test_call_is_one_bounded_delegation(self):
+        prompt = handoff.prompt_for("call", "test", "Review only")
+        self.assertIn("single delegation", prompt)
+        self.assertIn("do not independently dispatch another Agent", prompt)
+        self.assertIn("TERN-HANDOFF test RESULT", prompt)
+
     def test_stale_tool_and_user_echo_do_not_count(self):
         request = "TERN-HANDOFF test REQUEST"
         result = "TERN-HANDOFF test RESULT"
