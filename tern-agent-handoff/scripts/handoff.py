@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -42,18 +43,137 @@ def task_id(value):
         raise argparse.ArgumentTypeError("task ID must be a UUID")
 
 
+# Tern 1.0.7 encodes remote GUI Agent IDs differently from daemon IDs.
+# The Park control command takes the session's tagged 64-bit ID.
+def native_pane(gui_id):
+    n = int(gui_id)
+    if not (1 << 52 <= n < 1 << 53):
+        return None
+    return (((n >> 20) & ((1 << 26) - 1)) << 32) | (n & ((1 << 20) - 1))
+
+
+class WslWindow:
+    """Windows window control, while programs and files remain in WSL."""
+    def __init__(self, tern):
+        self.tern = tern
+        self.exe = shutil.which("tern.com") or shutil.which("tern.exe")
+        if not self.exe:
+            raise HandoffError("WSL: Windows Tern CLI not on PATH")
+        self.env = os.environ.copy()
+        names = {"TERN_PANE", "TERN_PANE_SOCKET", "TERN_DAEMON_SOCKET",
+                 "TERN_WINDOW_KEY", "TERN_EXE"}
+        for name in names:
+            self.env.pop(name, None)
+        self.env["WSLENV"] = ":".join(x for x in self.env.get("WSLENV", "").split(":")
+                                     if x and x.split("/")[0] not in names)
+        # ID encodings are version-specific; do not interpret unknown builds.
+        if not all(re.search(r"\b1\.0\.7\b", v) for v in
+                   (tern.run("--version"), self.invoke("--version", raw=True))):
+            raise HandoffError("WSL window bridge requires Tern 1.0.7 on both sides")
+        try:
+            user = subprocess.run(["cmd.exe", "/d", "/c", "echo %USERNAME%"], env=self.env,
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=True).stdout.decode("utf-8").strip()
+        except (OSError, subprocess.SubprocessError, UnicodeError) as e:
+            raise HandoffError("cannot identify Windows Tern daemon user") from e
+        if not user or any(c in user for c in "\\/\r\n%"):
+            raise HandoffError("invalid Windows daemon user")
+        self.socket = r"\\.\pipe\tern-" + user
+
+    def invoke(self, *args, window=None, control=False, timeout=15, raw=False):
+        env = self.env.copy()
+        words = [self.exe, *args]
+        if control:
+            env["TERN_PANE_SOCKET"] = self.socket
+            env["TERN_WINDOW_KEY"] = window or ""
+            env["WSLENV"] = ":".join(filter(None, (env["WSLENV"],
+                                       "TERN_PANE_SOCKET/w", "TERN_WINDOW_KEY/w")))
+        elif window:
+            words[2:2] = ["--window", window]
+        try:
+            p = subprocess.run(words, env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+                               timeout=timeout)
+        except (OSError, UnicodeError, subprocess.TimeoutExpired) as e:
+            raise HandoffError(f"Windows Tern {args[0]} unavailable: {e}") from e
+        if p.returncode:
+            raise HandoffError(f"Windows Tern {args[0]} exited {p.returncode}: "
+                               + (p.stderr.strip() or p.stdout.strip())[:600])
+        if raw:
+            return p.stdout
+        try:
+            return json.loads(p.stdout)
+        except ValueError as e:
+            raise HandoffError("Windows Tern returned invalid JSON") from e
+
+    def rows(self):
+        info = self.tern.run("inspect", "--json", parse=True)
+        locals_ = {str(p["pane"]): p for p in info["panes"] if "pane" in p}
+        result = []
+        for r in self.invoke("agents", "--all-windows", "--json"):
+            try:
+                gui = int(r["pane"])
+                native = native_pane(gui)
+                host = (gui >> 46) & 63
+            except (KeyError, ValueError, TypeError):
+                continue
+            row = locals_.get(str(native))
+            if not row or not host or r.get("host") != host:
+                continue
+            if not r.get("cwd") or r["cwd"] != row.get("cwd"):
+                continue
+            if self.tern.window and r.get("window") != self.tern.window:
+                continue
+            result.append({**r, "pane": native, "_gui_pane": gui})
+        return result
+
+    def route(self, row):
+        check = self.invoke("ctl", "agents", "get", str(row["_gui_pane"]),
+                            window=row.get("window"), control=True)
+        agent = check.get("agent", {})
+        if (check.get("ok") is not True or agent.get("pane") != row["_gui_pane"] or
+                agent.get("host") != row["host"] or agent.get("cwd") != row["cwd"]):
+            raise HandoffError("WSL GUI pane could not be verified on selected window")
+
+    def park(self, row):
+        self.route(row)
+        tagged = (int(row["host"]) << 56) | int(row["pane"])
+        reply = self.invoke("ctl", "park", "block", str(tagged),
+                            window=row.get("window"), control=True)
+        if reply.get("ok") is not True:
+            raise HandoffError("Windows Tern refused Park: " + str(reply.get("error")))
+        for _ in range(10):
+            info = self.tern.run("inspect", "--json", parse=True)
+            if any(str(p.get("pane", p.get("id"))) == str(row["pane"])
+                   for s in info.get("sessions", []) for p in s.get("parked", [])):
+                return
+            time.sleep(0.2)
+        raise HandoffError("Park reply succeeded but WSL daemon has not confirmed it")
+
+
+def is_wsl():
+    try:
+        return "microsoft" in Path("/proc/sys/kernel/osrelease").read_text().lower()
+    except OSError:
+        return False
+
+
 class Tern:
     def __init__(self, window=None):
         self.window = window or ""
         self.exe = os.environ.get("TERN_EXE") or "tern"
+        self.wsl = None
+        self.daemon_window = os.environ.get("TERN_WINDOW_KEY") or ""
 
     def run(self, *args, timeout=15, parse=False):
+        if self.wsl and args[0] == "park":
+            self.wsl.park(self.agent(args[1]))
+            return ""
         words = [self.exe, *args]
-        if self.window:
+        window = self.daemon_window if self.wsl else self.window
+        if window and args[0] != "--version":
             # Window flag belongs before -- (used for verbatim prompt / launch argv).
-            words[2:2] = ["--window", self.window]
+            words[2:2] = ["--window", window]
         try:
-            p = subprocess.run(words, capture_output=True, text=True, timeout=timeout)
+            p = subprocess.run(words, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
         except (OSError, subprocess.TimeoutExpired) as e:
             raise HandoffError(f"Tern {args[0]} unavailable or timed out: {e}") from e
         if p.returncode:
@@ -67,21 +187,41 @@ class Tern:
         return p.stdout
 
     def agents(self):
-        rows = self.run("agents", "--json", parse=True)
-        if not isinstance(rows, list):
-            raise HandoffError("unexpected Tern agents JSON")
-        return rows
+        if self.wsl:
+            return self.wsl.rows()
+        try:
+            rows = self.run("agents", "--json", parse=True)
+            if not isinstance(rows, list):
+                raise HandoffError("unexpected Tern agents JSON")
+            if rows or not is_wsl():
+                return rows
+        except HandoffError:
+            if not is_wsl():
+                raise
+        self.wsl = WslWindow(self)
+        return self.wsl.rows()
 
     def agent(self, pane, *, missing_ok=False):
         rows = [r for r in self.agents() if str(r.get("pane")) == str(pane)]
         if len(rows) == 1:
+            if self.wsl:
+                self.wsl.route(rows[0])
             return rows[0]
         if not rows and missing_ok:
             return None
         raise HandoffError(f"pane {pane} is not a unique Agent in this window")
 
     def transcript(self, pane):
-        rows = self.run("agents", "transcript", str(pane), "--last", "200", "--json", parse=True)
+        if self.wsl:
+            row = self.agent(pane)
+            rows = self.wsl.invoke("agents", "transcript", str(row["_gui_pane"]),
+                                   "--last", "200", "--json", window=row.get("window"))
+        else:
+            # release may read transcript before agent(); select transport first.
+            self.agents()
+            if self.wsl:
+                return self.transcript(pane)
+            rows = self.run("agents", "transcript", str(pane), "--last", "200", "--json", parse=True)
         if not isinstance(rows, list):
             raise HandoffError("unexpected Tern transcript JSON")
         return rows
@@ -90,9 +230,17 @@ class Tern:
         # Never re-send after an uncertain paste or Return. Knowledge of the
         # emitted CLI success alone cannot prove native chat accepted a prompt.
         self.run("send", str(pane), "paste", "--", text)
+        # The daemon fences input, not native composer processing. Let the
+        # pasted draft settle before the single Enter; never repeat blindly.
+        time.sleep(1.0)
         self.run("send", str(pane), "keys", "Enter")
 
     def wait(self, pane, seconds):
+        if self.wsl:
+            row = self.agent(pane)
+            return self.wsl.invoke("agents", "wait", str(row["_gui_pane"]),
+                                   "--until", "idle,waiting_input", "--timeout",
+                                   str(seconds), "--json", window=row.get("window"), timeout=seconds+4)
         return self.run("agents", "wait", str(pane), "--until", "idle,waiting_input",
                         "--timeout", str(seconds), "--json", timeout=seconds + 4, parse=True)
 

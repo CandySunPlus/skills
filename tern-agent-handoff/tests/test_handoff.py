@@ -223,5 +223,41 @@ class Protocol(unittest.TestCase):
         self.assertEqual(handoff.task_text("small", "test"), ("small", None))
 
 
+
+class WslBridgeTests(unittest.TestCase):
+    def test_real_id_roundtrip_and_park_tag(self):
+        native = 3616362463233
+        gui = 4573969254449153
+        self.assertEqual(handoff.native_pane(gui), native)
+        self.assertIsNone(handoff.native_pane(native))
+        ter = handoff.Tern()
+        bridge = object.__new__(handoff.WslWindow)
+        bridge.tern = ter
+        row = {"pane": native, "_gui_pane": gui, "host": 1, "window": "", "cwd": "/tmp"}
+        with patch.object(bridge, "route"), patch.object(bridge, "invoke", return_value={"ok": True}) as invoke, patch.object(ter, "run", return_value={"sessions": [{"parked": [{"pane": native}]}]}):
+            bridge.park(row)
+            invoke.assert_called_once_with("ctl", "park", "block", str((1 << 56) | native),
+                                           window="", control=True)
+
+    def test_wsl_matches_native_ids_and_cwd_only(self):
+        native = 3616362463233
+        gui = 4573969254449153
+        ter = handoff.Tern()
+        bridge = object.__new__(handoff.WslWindow)
+        bridge.tern = ter
+        rows = [{"pane": gui, "host": 1, "window": "", "cwd": "/tmp"},
+                {"pane": gui, "host": 1, "window": "", "cwd": "/wrong"},
+                {"pane": native, "host": 0, "window": "", "cwd": "/tmp"}]
+        with patch.object(bridge, "invoke", return_value=rows), patch.object(ter, "run", return_value={"panes": [{"pane": native, "cwd": "/tmp"}]}):
+            self.assertEqual(bridge.rows(), [{**rows[0], "pane": native, "_gui_pane": gui}])
+
+    def test_wsl_refuses_ambiguous_window(self):
+        ter = handoff.Tern()
+        native = 3616362463233
+        ter.wsl = object()
+        with patch.object(ter, "agents", return_value=[{"pane": native}, {"pane": native}]):
+            with self.assertRaises(handoff.HandoffError):
+                ter.agent(native)
+
 if __name__ == "__main__":
     unittest.main()

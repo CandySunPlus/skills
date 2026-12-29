@@ -38,7 +38,7 @@ python3 <技能目录>/scripts/handoff.py dispatch --mode call --cwd "$PWD" -- o
 TASK
 ```
 
-用 `--mode handoff` 启动接力；目标命令写在 `--` 后，参数保持原样。用户说 preset 时用核验后的 `omp --preset <名称>`，不会修改默认 preset。脚本读取标准输入，验证新 Agent、传递任务及唯一标记，然后停放。默认继承 TERN_PANE；没有时明确指定 `--source`，有必要时指定 `--window`。没有 Tern 或目标无法被识别时报告阻塞，不改用其他 Agent。14 KiB 以上任务书由脚本写入专属临时目录并通过路径传递。
+用 `--mode handoff` 启动接力；目标命令写在 `--` 后，参数保持原样。用户说 preset 时用核验后的 `omp --preset <名称>`，不会修改默认 preset。脚本读取标准输入，验证新 Agent、传递任务及唯一标记，然后停放。默认继承 TERN_PANE；没有时明确指定 `--source`，有必要时指定 `--window`。WSL 中若没有本机原生窗口，脚本尝试通过本机 Windows Tern 1.0.7（`tern.com`，需在 PATH 中）读取 GUI Agent 状态并 Park；程序启动、发送与文件仍在 WSL daemon 内。同一 pane 的两种 ID 自动转换并核验，不安装 Windows 服务。Windows Tern 未显示对应 WSL pane、版本不兼容或多个窗口/Host 匹配时报告阻塞，不猜目标、不静默降级。其他远程 Host 不具备本机窗口控制通路时仍报告阻塞。14 KiB 以上任务书由脚本写入专属临时目录并通过路径传递。
 
 记录脚本返回的 `id`、`pane`、`window`、`workflow_id`（call）与可选 `temp_dir`，保留在主控会话与任务总结中。只有 `submitted` 表示在目标窗格的对话记录中验到了本次请求；其他状态保留窗格供排查，禁止盲目重发。
 
@@ -68,6 +68,6 @@ python3 <技能目录>/scripts/handoff.py release --pane <pane> --id <id>
 
 `accepted` 表示已核验 START 进入 B 的对话；A 从此退出该任务的主控。release 若不确定，A 保持暂停，先核对对应 transcript；不要重新派发或恢复写入。B 继续工作，不关闭其窗格。
 
-call 的整个 workflow 完成、结果被 A 收到并保留后，关闭本次新建的空闲窗格（`tern close <pane>`，如需加相同 window）；若用户想查看则保留停放。只清理本次 dispatch 或 followup 生成的临时目录，确认 B 不再需要其中内容后再删；失败和阻塞保留诊断入口。其他窗格和文件保持不变。
+call 的整个 workflow 完成、结果被 A 收到并保留后，关闭本次新建的空闲窗格（`tern close <pane>`；WSL 用 WSL daemon 的原生 pane ID，不传 Windows window key）；若用户想查看则保留停放。只清理本次 dispatch 或 followup 生成的临时目录，确认 B 不再需要其中内容后再删；失败和阻塞保留诊断入口。其他窗格和文件保持不变。
 
 用 `python3 <技能目录>/scripts/handoff.py --help` 查看参数。Tern 1.0.7 的 CLI 是基准；运行环境缺少功能时报告真实错误。脚本不保证 Agent 执行质量、模型额度或权限隔离；写入边界由任务授权和执行环境共同约束。
